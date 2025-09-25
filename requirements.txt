@@ -1,0 +1,7 @@
+playwright
+python-dotenv
+pywhatkit
+pyautogui
+pillow 
+pywin32
+

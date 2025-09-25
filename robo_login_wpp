@@ -1,0 +1,236 @@
+
+import os
+import time
+import datetime
+from pathlib import Path
+from playwright.sync_api import sync_playwright, TimeoutError as PWTimeoutError
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from email.mime.base import MIMEBase
+from email import encoders
+from dotenv import load_dotenv
+import pywhatkit as kit
+import pyautogui
+import sys
+import traceback
+
+# =========================
+# Carregar e validar .env
+# =========================
+load_dotenv()
+
+def required(varname: str) -> str:
+    val = os.getenv(varname, "").strip()
+    if not val:
+        raise RuntimeError(f"Variável de ambiente obrigatória ausente: {varname}")
+    return val
+
+URL = required("URL")
+USUARIO = required("USUARIO")
+SENHA = required("SENHA")
+
+# E-mail
+EMAIL_REMETENTE = required("EMAIL_REMETENTE")
+EMAIL_DESTINATARIO = required("EMAIL_DESTINATARIO")
+SMTP_SERVIDOR = required("SMTP_SERVIDOR")
+SMTP_PORTA = int(os.getenv("SMTP_PORTA", 587))
+SMTP_SENHA = required("SMTP_SENHA")
+
+# WhatsApp
+NUMERO_DESTINO = required("WHATSAPP_DESTINO")  # ex: +5599999999999
+
+# ================
+# Utilitários
+# ================
+def now():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def log(msg: str):
+    print(f"[{now()}] {msg}")
+
+def timestamped_screenshot_name(prefix="screenshot", ext="png") -> str:
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    return f"{prefix}_{ts}.{ext}"
+
+def to_abs(path: str) -> str:
+    return str(Path(path).resolve())
+
+# =========================
+# E-mail
+# =========================
+def enviar_email(mensagem: str, screenshot_path: str | None = None):
+    msg = MIMEMultipart()
+    msg["Subject"] = "Status do Login no UNICODE"
+    msg["From"] = EMAIL_REMETENTE
+    msg["To"] = EMAIL_DESTINATARIO
+
+    msg.attach(MIMEText(mensagem, "plain"))
+
+    if screenshot_path:
+        abs_path = to_abs(screenshot_path)
+        if os.path.exists(abs_path):
+            with open(abs_path, "rb") as f:
+                part = MIMEBase("application", "octet-stream")
+                part.set_payload(f.read())
+                encoders.encode_base64(part)
+                part.add_header("Content-Disposition",
+                                f"attachment; filename={os.path.basename(abs_path)}")
+                msg.attach(part)
+        else:
+            log(f"⚠️ Anexo não encontrado para e-mail: {abs_path}")
+
+    try:
+        with smtplib.SMTP(SMTP_SERVIDOR, SMTP_PORTA) as servidor:
+            servidor.starttls()
+            servidor.login(EMAIL_REMETENTE, SMTP_SENHA)
+            servidor.sendmail(EMAIL_REMETENTE, EMAIL_DESTINATARIO, msg.as_string())
+        log("📧 Email enviado com sucesso!")
+    except Exception as e:
+        log(f"❌ Erro ao enviar e-mail: {e}")
+        traceback.print_exc(file=sys.stdout)
+
+# =========================
+# WhatsApp (pywhatkit)
+# =========================
+def enviar_whatsapp_com_imagem(caption: str, screenshot_path: str, retries: int = 1):
+    """
+    Envia UMA mensagem pelo WhatsApp com imagem + legenda (caption).
+    Evita abrir duas abas e garante o anexo.
+    """
+    abs_path = to_abs(screenshot_path)
+    if not os.path.exists(abs_path):
+        log(f"❌ Screenshot não encontrado: {abs_path}")
+        return
+
+    tentativa = 0
+    while True:
+        try:
+            log(f"📲 Enviando WhatsApp para {NUMERO_DESTINO} (com anexo)...")
+            # wait_time: tempo de espera para o WhatsApp Web carregar (ajuste se sua máquina for mais lenta)
+            # tab_close=True fecha a aba depois de alguns segundos (close_time)
+            kit.sendwhats_image(
+                receiver=NUMERO_DESTINO,
+                img_path=abs_path,
+                caption=caption,
+                wait_time=40,
+                tab_close=True,
+                close_time=15
+            )
+
+            # Pequena margem para garantir que a mensagem foi preparada
+            time.sleep(7)
+            # Em alguns ambientes, o ENTER final ajuda a concluir o envio
+            pyautogui.press("enter")
+            log("✅ WhatsApp enviado (imagem + legenda).")
+            break
+
+        except Exception as e:
+            tentativa += 1
+            log(f"❌ Erro ao enviar WhatsApp (tentativa {tentativa}): {e}")
+            traceback.print_exc(file=sys.stdout)
+            if tentativa > retries:
+                log("⚠️ Desistindo de reenviar WhatsApp.")
+                break
+            time.sleep(5)
+            log("🔁 Tentando novamente...")
+
+# =========================
+# Playwright - login
+# =========================
+def testar_login() -> tuple[str, str]:
+    # prints com timestamp
+    pre_screenshot = timestamped_screenshot_name("screenshot_prelogin")
+    post_screenshot = timestamped_screenshot_name("screenshot_poslogin")
+
+    abs_pre = to_abs(pre_screenshot)
+    abs_post = to_abs(post_screenshot)
+
+    # ajustes finos de tempo (aumente/reduza conforme desempenho da máquina/rede)
+    WAIT_AFTER_PAGE_LOAD_MS = 1500   # espera após abrir a URL
+    WAIT_AFTER_FILL_MS = 800         # espera após preencher os campos
+    WAIT_AFTER_CLICK_MS = 2500       # espera após clicar em "Entrar" (além do networkidle)
+
+    with sync_playwright() as p:
+        # slow_mo adiciona um delay entre TODAS as ações (bom para “dar tempo” do print pegar)
+        browser = p.chromium.launch(headless=True, slow_mo=250)
+        context = browser.new_context(viewport={"width": 1366, "height": 768})
+        page = context.new_page()
+
+        page.set_default_timeout(30_000)
+        page.set_default_navigation_timeout(30_000)
+
+        try:
+            log(f"🌐 Acessando: {URL}")
+            page.goto(URL, wait_until="domcontentloaded")
+            page.wait_for_timeout(WAIT_AFTER_PAGE_LOAD_MS)
+
+            log("⌨️ Preenchendo usuário e senha...")
+            page.wait_for_selector("input[ng-model='userName']")
+            page.locator("input[ng-model='userName']").fill(USUARIO)
+
+            page.wait_for_selector("input[ng-model='password']")
+            page.locator("input[ng-model='password']").fill(SENHA)
+
+            # dá tempo de a tela refletir os campos preenchidos
+            page.wait_for_timeout(WAIT_AFTER_FILL_MS)
+
+            # PRINT 1: formulário preenchido (antes de clicar)
+            page.screenshot(path=abs_pre, full_page=True)
+
+            # Clica para logar
+            page.locator("button.btn-primary").click()
+
+            # espera pelo carregamento pós-login
+            # (1) melhor: aguarde um seletor que só existe na home, se você souber qual é
+            #     ex.: page.wait_for_selector("div.dashboard-container", timeout=15000)
+            # (2) genérico: aguarde “rede ociosa” + uma folguinha
+            try:
+                page.wait_for_load_state("networkidle", timeout=15_000)
+            except Exception:
+                pass
+
+            page.wait_for_timeout(WAIT_AFTER_CLICK_MS)
+
+            # PRINT 2: após o login (ou tentativa)
+            page.screenshot(path=abs_post, full_page=True)
+
+            if "/home" in page.url:
+                status = "✅ Login realizado com sucesso!                --MENSAGEM AUTOMATICA--"
+            else:
+            
+                status = f"❌ Falha ao logar. URL atual: {page.url}"
+
+            log(status)
+            # retornamos o print pós-login como anexo principal
+            return status, abs_post
+
+        except Exception as e:
+            log(f"❌ Erro no robô: {e}")
+            try:
+                # ainda tenta capturar o estado atual da tela
+                page.screenshot(path=abs_post, full_page=True)
+            except Exception:
+                pass
+            return f"❌ Erro no robô: {str(e)}", abs_post
+
+        finally:
+            context.close()
+            browser.close()
+
+
+# =========================
+# Main
+# =========================
+if __name__ == "__main__":
+    status, screenshot = testar_login()
+
+    # 1) E-mail (com anexo)
+    enviar_email(status, screenshot)
+
+    # 2) WhatsApp: manda IMAGEM + legenda (status)
+    #    -> evita abrir 2 abas e garante o anexo
+    enviar_whatsapp_com_imagem(status, screenshot, retries=1)
+
+    print(status)
+
